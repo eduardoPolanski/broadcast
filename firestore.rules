@@ -1,0 +1,197 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function ownsExisting() {
+      return isSignedIn() && request.auth.uid == resource.data.tenantId;
+    }
+
+    function ownsWrite() {
+      return isSignedIn() && request.auth.uid == request.resource.data.tenantId;
+    }
+
+    function tenantIdUnchanged() {
+      return request.resource.data.tenantId == resource.data.tenantId;
+    }
+
+    function canChangeOnly(keys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+
+    function ownsConnection(connectionId) {
+      return connectionId is string
+        && exists(/databases/$(database)/documents/connections/$(connectionId))
+        && get(/databases/$(database)/documents/connections/$(connectionId)).data.tenantId == request.auth.uid;
+    }
+
+    function validConnectionData(docId) {
+      return request.resource.data.keys().hasOnly([
+          "id",
+          "name",
+          "tenantId",
+          "createdAt",
+          "updatedAt"
+        ])
+        && request.resource.data.id is string
+        && request.resource.data.id == docId
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0
+        && request.resource.data.name.size() <= 120
+        && request.resource.data.tenantId is string
+        && request.resource.data.createdAt is timestamp
+        && request.resource.data.updatedAt is timestamp;
+    }
+
+    function validConnectionUpdate(docId) {
+      return validConnectionData(docId)
+        && canChangeOnly(["name", "updatedAt"]);
+    }
+
+    function validContactData(docId) {
+      return request.resource.data.keys().hasOnly([
+          "id",
+          "name",
+          "phone",
+          "connectionId",
+          "tenantId",
+          "createdAt",
+          "updatedAt"
+        ])
+        && request.resource.data.id is string
+        && request.resource.data.id == docId
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0
+        && request.resource.data.name.size() <= 120
+        && request.resource.data.phone is string
+        && request.resource.data.phone.matches('^[0-9]{10,11}$')
+        && request.resource.data.connectionId is string
+        && request.resource.data.tenantId is string
+        && request.resource.data.createdAt is timestamp
+        && request.resource.data.updatedAt is timestamp
+        && ownsConnection(request.resource.data.connectionId);
+    }
+
+    function validContactUpdate(docId) {
+      return validContactData(docId)
+        && canChangeOnly(["name", "phone", "updatedAt"]);
+    }
+
+    function validMessageContact(contactId, connectionId) {
+      let contact = get(/databases/$(database)/documents/contacts/$(contactId));
+
+      return contactId is string
+        && contact.data.tenantId == request.auth.uid
+        && contact.data.connectionId == connectionId;
+    }
+
+    function validMessageContactAt(contactIds, connectionId, index) {
+      return contactIds.size() <= index
+        || validMessageContact(contactIds[index], connectionId);
+    }
+
+    function validMessageContacts(contactIds, connectionId) {
+      return contactIds.size() > 0
+        && contactIds.size() <= 10
+        && validMessageContactAt(contactIds, connectionId, 0)
+        && validMessageContactAt(contactIds, connectionId, 1)
+        && validMessageContactAt(contactIds, connectionId, 2)
+        && validMessageContactAt(contactIds, connectionId, 3)
+        && validMessageContactAt(contactIds, connectionId, 4)
+        && validMessageContactAt(contactIds, connectionId, 5)
+        && validMessageContactAt(contactIds, connectionId, 6)
+        && validMessageContactAt(contactIds, connectionId, 7)
+        && validMessageContactAt(contactIds, connectionId, 8)
+        && validMessageContactAt(contactIds, connectionId, 9);
+    }
+
+    function validMessageTimestamps() {
+      return (
+          request.resource.data.status == "scheduled"
+          && request.resource.data.scheduledAt is timestamp
+          && request.resource.data.scheduledAt > request.time
+          && (!('sentAt' in request.resource.data) || request.resource.data.sentAt == null)
+        ) || (
+          request.resource.data.status == "sent"
+          && request.resource.data.sentAt is timestamp
+          && (!('scheduledAt' in request.resource.data)
+              || request.resource.data.scheduledAt == null
+              || request.resource.data.scheduledAt is timestamp)
+        );
+    }
+
+    function validMessageData(docId) {
+      return request.resource.data.keys().hasOnly([
+          "id",
+          "connectionId",
+          "contactIds",
+          "content",
+          "status",
+          "scheduledAt",
+          "sentAt",
+          "tenantId",
+          "createdAt",
+          "updatedAt"
+        ])
+        && request.resource.data.id is string
+        && request.resource.data.id == docId
+        && request.resource.data.connectionId is string
+        && request.resource.data.contactIds is list
+        && request.resource.data.content is string
+        && request.resource.data.content.size() > 0
+        && request.resource.data.content.size() <= 2000
+        && request.resource.data.status in ["sent", "scheduled"]
+        && request.resource.data.tenantId is string
+        && request.resource.data.createdAt is timestamp
+        && request.resource.data.updatedAt is timestamp
+        && validMessageContacts(request.resource.data.contactIds, request.resource.data.connectionId)
+        && validMessageTimestamps();
+    }
+
+    function validScheduledMessageEdit() {
+      return request.resource.data.status == "scheduled"
+        && canChangeOnly(["content", "contactIds", "scheduledAt", "updatedAt"]);
+    }
+
+    function validSentMessageEdit() {
+      return request.resource.data.status == "sent"
+        && canChangeOnly(["content", "contactIds", "updatedAt"]);
+    }
+
+    function validMessageUpdate(docId) {
+      return validMessageData(docId)
+        && (
+          (resource.data.status == "scheduled" && validScheduledMessageEdit())
+          || (resource.data.status == "sent" && validSentMessageEdit())
+        );
+    }
+
+    match /connections/{docId} {
+      allow read: if ownsExisting();
+      allow create: if ownsWrite() && validConnectionData(docId);
+      allow update: if ownsExisting() && ownsWrite() && tenantIdUnchanged() && validConnectionUpdate(docId);
+      allow delete: if ownsExisting();
+    }
+
+    match /contacts/{docId} {
+      allow read: if ownsExisting();
+      allow create: if ownsWrite() && validContactData(docId);
+      allow update: if ownsExisting() && ownsWrite() && tenantIdUnchanged() && validContactUpdate(docId);
+      allow delete: if ownsExisting();
+    }
+
+    match /messages/{docId} {
+      allow read: if ownsExisting();
+      allow create: if ownsWrite() && validMessageData(docId);
+      allow update: if ownsExisting() && ownsWrite() && tenantIdUnchanged() && validMessageUpdate(docId);
+      allow delete: if ownsExisting();
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
